@@ -72,7 +72,7 @@ struct MegaMoEConfig {
     // Non-blocking L1 -> L2 readiness release
     bool use_async_l2_release;
 
-    // Small-B tail-SM fast dispatch (0 = default, 1 = 1-SM tail, 2 = per-rank parallel tail)
+    // Small-B tail-SM fast dispatch (0 = default, 1 = 1-SM tail, 2 = per-rank parallel tail, 3 = 2 without sentinel combine)
     int fast_dispatch_mode;
 
     // Opt-in small-B in-kernel v4.bf16x2 combine (`DG_MEGA_MOE_IN_KERNEL_COMBINE=1`)
@@ -108,6 +108,18 @@ struct MegaMoEConfig {
 
 static bool is_mma_with_sf(const MmaKind& mma_kind) {
     return mma_kind == MmaKind::MXFP8FP4 or mma_kind == MmaKind::MXFP4 or mma_kind == MmaKind::NVFP4;
+}
+
+// SM103 FP8xFP4: 128-row tiles with the SIMT pull, whose smaller send buffers buy one more pipeline stage.
+// `DG_MEGA_MOE_BM128_SIMT=0` restores the TMA pull and the previous tile switch point.
+static bool use_bm128_simt_pull(const MmaKind& mma_kind) {
+    return mma_kind == MmaKind::MXFP8FP4 and get_sm10x_arch() == SM10xArch::SM103 and
+           deep_jit::get_env<int>("DG_MEGA_MOE_BM128_SIMT", 1) != 0;
+}
+
+// `sched::kOpt*` bits, 0 = previous protocol. Must be equal on all ranks
+static uint32_t get_mega_moe_opt() {
+    return static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_OPT", static_cast<int>(sched::kOptDefault)));
 }
 
 struct MegaMoEConfigParams {
@@ -183,7 +195,7 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
         case SM10xArch::SM103: {
             const bool use_k96 = use(MegaMoEMainloop::SM103UltraK96, "DG_MEGA_MOE_SM103_K96");
             // Smaller store tiles recover pipeline stages without a `DG_MEGA_MOE_TILES` override:
-            // K=96 BM=192 -> 32/8 (6 stages), NVFP4 BM=240 -> 24/8, MXFP8FP4 BM=64 -> 8/8,
+            // K=96 BM=192 -> 32/8 (6 stages), NVFP4 BM=240 -> 24/8, MXFP8FP4 BM=64 -> 8/8, BM=128 -> 16/8,
             // and non-gated MXFP8FP4 BM=192 with wide pulls (>= 6 KiB) -> 32/16 (6 stages at H=8192).
             int eff_store_l1 = tile.store_block_m_l1, eff_store_l2 = tile.store_block_m_l2;
             if (not tile.has_tile_override) {
@@ -194,6 +206,9 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
                 } else if (cfg.mma_kind == MmaKind::MXFP8FP4) {
                     if (tile.block_m == 64) {
                         eff_store_l1 = 8, eff_store_l2 = 8;
+                    } else if (tile.block_m == 128) {
+                        // Leaves room for a ninth weight stage (with 8 activation stages, see `num_act_stages`)
+                        eff_store_l1 = 16, eff_store_l2 = 8;
                     } else if (tile.block_m == 192 and not cfg.is_gated and tile.num_bytes_per_pull >= 6144) {
                         eff_store_l1 = 32, eff_store_l2 = 16;
                     }
@@ -207,7 +222,8 @@ static MegaMoEArchPolicy get_mega_moe_arch_policy(
                  cfg.hidden % (cfg.use_fp8_combine ? 2048 : 1024) == 0);
             const bool default_simt_pull =
                 (cfg.mma_kind == MmaKind::NVFP4 and tile.block_m <= 128) or
-                (cfg.mma_kind == MmaKind::MXFP8FP4 and tile.block_m <= 64 and can_mxfp8fp4_simt_pull);
+                (cfg.mma_kind == MmaKind::MXFP8FP4 and tile.block_m <= (use_bm128_simt_pull(cfg.mma_kind) ? 128 : 64) and
+                 can_mxfp8fp4_simt_pull);
             return {use_k96 ? MegaMoEMainloop::SM103UltraK96 : MegaMoEMainloop::Default,
                     eff_store_l1, eff_store_l2,
                     simt_pull(default_simt_pull), SM100ArchSpec::smem_capacity};
@@ -382,6 +398,11 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
             block_m = 256;
     }
 
+    // Routing skew spills hot experts out of 64-row tiles well before the average expert fills one: from 24 expected rows
+    // (192 tokens per rank at EP8, 384 experts, top-6) 128-row tiles with SIMT pull win across real and skewed loads
+    if (block_m == 64 and num_expected_tokens >= 24.0f and num_experts / num_ranks <= 64 and use_bm128_simt_pull(mma_kind))
+        block_m = 128;
+
     // Must divide `WG_BLOCK_M` (= block_m / 2), which pins each arm: 240 -> 120 and
     // 128 -> 64 cannot take 48, 192 -> 96 can and halves its store iterations.
     // Use smaller, asymmetric store blocks at FP8xFP4 prefill to save shared memory for sufficient TMA pipeline depth
@@ -427,7 +448,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     const MmaKind& mma_kind,
     const bool& use_packed_fp4_k64 = false, const bool& use_simt_pull = false,
     const int& num_pull_tokens = 1, int* capped_pull_tokens = nullptr,
-    const int& min_stages = 2, const bool& is_gated = true) {
+    const int& min_stages = 2, const bool& is_gated = true, const int& num_act_stages = 0) {
     constexpr int kSmemAlignment = 1024;
     constexpr int kNumEpilogueStages = 2;
     constexpr int kNumTMAStoreStages = 2;
@@ -449,7 +470,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
 
     // Barriers (stage-independent): dispatch + tensor memory full/empty + combine (2 per epilogue warp)
     // + schedule task publish full/empty barriers.
-    const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2) * 8;
+    const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * sched::kNumMaxCombineLoadStages + kNumScheduleStages * 2) * 8;
 
     // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange.
     const int smem_amax_reduction = is_mma_with_sf(mma_kind) ?
@@ -509,6 +530,18 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
     // Select maximum number of stages
     const int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
     DG_HOST_ASSERT(num_stages >= 2);
+
+    // Split rings: activations come from L2 and need fewer stages in flight than the weights read from HBM. Packed as
+    // weight stages | activation stages << 8
+    if (num_act_stages > 0) {
+        const int smem_size_per_act_stage = smem_a_size_per_stage + smem_sfa_per_stage + smem_stage_barriers;
+        const int smem_size_per_weight_stage = smem_b_size_per_stage + smem_sfb_per_stage + smem_stage_barriers;
+        const int smem_acts = smem_fixed + num_act_stages * smem_size_per_act_stage;
+        const int num_weight_stages = (smem_capacity - smem_acts) / smem_size_per_weight_stage;
+        DG_HOST_ASSERT(num_weight_stages >= 2);
+        if (num_weight_stages >= num_stages)
+            return {num_weight_stages | num_act_stages << 8, smem_acts + num_weight_stages * smem_size_per_weight_stage};
+    }
 
     return {num_stages, smem_fixed + num_stages * smem_size_per_stage};
 }
@@ -618,7 +651,8 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind, uses_packed_fp4_weights(policy.mainloop), policy.use_simt_pull,
-        num_pull_tokens, &num_pull_tokens, min_stages, is_gated);
+        num_pull_tokens, &num_pull_tokens, min_stages, is_gated,
+        has_shared and policy.mainloop == MegaMoEMainloop::Default and mma_kind == MmaKind::MXFP8FP4 and block_m == 128 ? 8 : 0);
 
     // Fall back to `Default` if the pipeline has too few stages for the selected mainloop (e.g. `DG_MEGA_MOE_TILES`
     // with large store tiles on SM103 K=96, which groups 3 stages at a time)
@@ -635,10 +669,23 @@ static MegaMoEConfig get_mega_moe_config(const MegaMoEConfigParams& cfg) {
         sm107_decode or hidden < 2 * intermediate_hidden or (hidden == 2 * intermediate_hidden and sm10x_arch != SM10xArch::SM107);
 
     // Small-B tail-SM fast dispatch: 1 = 1-SM tail, 2 = per-rank parallel tail, 0 = default
-    const int fast_dispatch_mode =
+    int fast_dispatch_mode =
         ((num_ranks > 1) and (num_tokens <= layout::kMaxFastDispatchTokens) and (not with_post_expert_norm))
             ? ((num_tokens <= (num_dispatch_threads / 32) * (32 / num_topk)) ? 1 : 2)
             : 0;
+    // With shared experts, publish early on larger batches too: 3 = mode 2 with the ordinary combine
+    const bool use_ext_sentinel = (get_mega_moe_opt() & sched::kOptMultiBankSentinel) != 0 and
+        sched::has_extended_sentinel_space(
+            static_cast<uint32_t>(num_ring_tokens),
+            static_cast<uint32_t>(num_topk + (has_shared ? 1 : 0)),
+            static_cast<uint32_t>(hidden));
+    const int max_sentinel_tokens = use_ext_sentinel ? sched::kMaxExtendedSentinelTokens : sched::kMaxSentinelTokens;
+    const int max_early_dispatch_tokens = std::max(sched::kMaxEarlyDispatchTokens, max_sentinel_tokens);
+    constexpr uint32_t kLargeBatchOpts = sched::kOptEarlyDispatch | sched::kOptLargeEarlyDispatch;
+    if (fast_dispatch_mode == 0 and num_ranks > 1 and has_shared and not with_post_expert_norm and
+            (get_mega_moe_opt() & kLargeBatchOpts) == kLargeBatchOpts and num_tokens <= max_early_dispatch_tokens and
+            (num_tokens <= max_sentinel_tokens or num_tokens >= sched::kMinOrdinaryEarlyDispatchTokens))
+        fast_dispatch_mode = num_tokens <= max_sentinel_tokens ? 2 : 3;
 
     // A single wide decode row has little work per expert. On full SM107
     // EP8 grids, fewer CTA pairs reduce polling and queue contention.

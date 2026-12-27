@@ -250,6 +250,7 @@ MEGA_MOE_BLACKWELL=(
   test_mega_moe_l1_sentinel.py
   test_mega_moe_nvfp4_alphas.py
   test_mega_moe_global_tokens.py
+  test_mega_moe_decode_opt.py
   test_mega_moe_pre_dispatch.py
   test_mega_moe_relu2.py
   test_mega_moe_combine_epilogue.py
@@ -315,12 +316,16 @@ elif [ "${ARCH_MAJOR}" -ge 10 ]; then
     run_test test_mega_moe_global_tokens.py --num-processes "${L1_NPROC}" --mma-type mxf4xmxf4 \
       --num-tokens 4096 --num-max-tokens-per-rank 4096
     run_test test_mega_moe_global_tokens.py --num-processes "${L1_NPROC}" --x-scales
+    # Decode optimizations (`DG_MEGA_MOE_OPT`, `DG_MEGA_MOE_BM128_SIMT`) against the same kernel with all of them off
+    run_test test_mega_moe_decode_opt.py --num-processes "${NPROC}"
+    run_test test_mega_moe_decode_opt.py --num-processes "${L1_NPROC}" --num-shared-experts 0
     run_test test_mega_moe_relu2.py --num-processes "${NPROC}"
     run_test test_mega_moe_combine_epilogue.py --num-processes "${L1_NPROC}"
     run_test test_powlu_mega_moe.py --num-processes "${NPROC}"
   else
     skip_test test_mega_moe_nvfp4_alphas.py "requires at least 2 ranks"
     skip_test test_mega_moe_global_tokens.py "requires at least 2 ranks"
+    skip_test test_mega_moe_decode_opt.py "requires at least 2 ranks"
     skip_test test_mega_moe_relu2.py "requires at least 2 ranks"
     skip_test test_powlu_mega_moe.py "requires at least 2 ranks"
   fi

@@ -378,7 +378,7 @@ static void __instantiate_kernel() {{
         {}, {},
         {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, {}, {}, {}, {}, {}
+        {}, {}, {}, {}, {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -425,7 +425,8 @@ static void __instantiate_kernel() {{
     config.use_async_l2_release ? "true" : "false",
     config.fast_dispatch_mode,
     config.allow_atomic_peers ? "true" : "false",
-    config.use_in_kernel_combine ? "true" : "false"));
+    config.use_in_kernel_combine ? "true" : "false",
+    get_mega_moe_opt()));
     // Launch
     launch_with_shared_memory_mode(
         get_smem_mode_for_mega_moe(config.smem_size), kernel, {

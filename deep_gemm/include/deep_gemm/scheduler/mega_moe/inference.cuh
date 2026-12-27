@@ -79,6 +79,67 @@ CUTLASS_HOST_DEVICE constexpr int get_num_max_live_pool_blocks(
     return cute::min(num_total_m_blocks, num_live_blocks_after_warmup + frontier_growth + wave_margin);
 }
 
+// Options of the general protocol on small batches (`DG_MEGA_MOE_OPT`). The first group changes what ranks send each other,
+// so all ranks must run with the same mask (and the same build)
+static constexpr uint32_t kOptEarlyDispatch       = 1u << 0;   // Tail SMs publish the counts before the cluster sync
+static constexpr uint32_t kOptSentinelCombine     = 1u << 2;   // Sentinel combine next to a shared expert
+static constexpr uint32_t kOptInlineSingletons    = 1u << 6;   // Counts of one carry the source index
+static constexpr uint32_t kOptSentinelPush        = 1u << 20;  // Senders push activations (`fast_dispatch_mode` 1)
+static constexpr uint32_t kOptMultiBankSentinel   = 1u << 22;  // Sentinel combine up to 256 tokens, in four signal tails
+static constexpr uint32_t kOptPush48              = 1u << 23;  // Sender push up to 48 tokens (`fast_dispatch_mode` 2)
+// Local to one rank
+static constexpr uint32_t kOptLargeEarlyDispatch  = 1u << 3;   // Early publish above 64 tokens per rank
+static constexpr uint32_t kOptPollOncePerCTA      = 1u << 4;   // One count-polling dispatch warp per CTA
+static constexpr uint32_t kOptBalancedPull        = 1u << 5;   // No per-expert pulls when an expert has more rows than pull groups
+static constexpr uint32_t kOptSharedL2LastBM16    = 1u << 7;   // Shared L2 tasks after the routed ones, 16-row tiles
+static constexpr uint32_t kOptSharedL2LastBM64    = 1u << 16;  // Same, 32- and 64-row tiles
+static constexpr uint32_t kOptSpreadHotBlocks     = 1u << 24;  // Interleave the blocks of hot experts (64- to 128-row tiles)
+static constexpr uint32_t kOptDeepCombine         = 1u << 29;  // Four top-k rows in flight per ordinary combine warp, not two
+static constexpr uint32_t kOptDefault =
+    kOptEarlyDispatch | kOptSentinelCombine | kOptInlineSingletons | kOptSentinelPush | kOptMultiBankSentinel | kOptPush48 |
+    kOptLargeEarlyDispatch | kOptPollOncePerCTA | kOptBalancedPull | kOptSharedL2LastBM16 | kOptSharedL2LastBM64 |
+    kOptSpreadHotBlocks | kOptDeepCombine;
+
+// Top-k rows that each warp of the ordinary combine keeps in flight, at most
+static constexpr int kNumMaxCombineLoadStages = 4;
+
+// Token limits per rank of the general protocol's fast paths: sentinel combine (its rows must fit the unused tail of the
+// L2 masks, or all four unused ring-signal tails with `kOptMultiBankSentinel`), and tail-SM count publishing
+static constexpr int kMaxSentinelTokens = 96;
+static constexpr int kMaxExtendedSentinelTokens = 256;
+// With the ordinary combine, publishing early gains about 2 % from 257 to 768 tokens. Known cost: 384 tokens whose routes
+// all stay on their own rank run 3 % slower
+static constexpr int kMinOrdinaryEarlyDispatchTokens = 257;
+static constexpr int kMaxEarlyDispatchTokens = 768;
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sentinel_reserved_ring_blocks(uint32_t ring_tokens) {
+    return math::constexpr_align(
+        math::constexpr_ceil_div(ring_tokens, static_cast<uint32_t>(layout::kMinCandidateBlockM)), 4u);
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sentinel_bank0_tokens(
+    uint32_t ring_tokens, uint32_t combine_slots, uint32_t hidden) {
+    const uint32_t reserved = get_sentinel_reserved_ring_blocks(ring_tokens);
+    if (reserved >= layout::MegaMoESignals::kNumMaxRingBlocks or combine_slots == 0 or hidden == 0 or hidden % 8 != 0)
+        return 0u;
+    return ((layout::MegaMoESignals::kNumMaxRingBlocks - reserved) / 2u) / (combine_slots * (hidden / 8u));
+}
+
+CUTLASS_HOST_DEVICE constexpr uint32_t get_sentinel_bank123_tokens(
+    uint32_t ring_tokens, uint32_t combine_slots, uint32_t hidden) {
+    const uint32_t reserved = get_sentinel_reserved_ring_blocks(ring_tokens);
+    if (reserved >= layout::MegaMoESignals::kNumMaxRingBlocks or combine_slots == 0 or hidden == 0 or hidden % 8 != 0)
+        return 0u;
+    return ((layout::MegaMoESignals::kNumMaxRingBlocks - reserved) / 4u) / (combine_slots * (hidden / 8u));
+}
+
+CUTLASS_HOST_DEVICE constexpr bool has_extended_sentinel_space(
+    uint32_t ring_tokens, uint32_t combine_slots, uint32_t hidden) {
+    return get_sentinel_bank0_tokens(ring_tokens, combine_slots, hidden) +
+           3u * get_sentinel_bank123_tokens(ring_tokens, combine_slots, hidden) >=
+           static_cast<uint32_t>(kMaxExtendedSentinelTokens);
+}
+
 // Computation phase for the current block
 enum class BlockPhase : uint32_t {
     None = 0,
@@ -227,6 +288,8 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           bool kDecode = false,
           // BF16 contributes once per SM. FP8 dispatch aggregates on the sender.
           uint32_t kArrivalsPerRank = kNumSMs,
+          // `kOpt*` bits. Only the shared L2 order and the hot-block spreading matter here
+          uint32_t kOptMask = 0,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -274,6 +337,16 @@ struct MegaMoEScheduler {
     uint32_t stored_num_tokens_per_expert[kNumExpertsPerLane] = {};
     uint32_t stored_expert_id[kNumExpertsPerLane] = {};
     uint32_t num_total_m_blocks = 0;
+
+    // Hot-block spreading (`kOptSpreadHotBlocks`): an expert with many M blocks feeds from L2 after its first one, so its blocks keep the MMA
+    // busy and leave HBM idle, while single-block experts do the opposite. Claim order interleaves the later blocks of such
+    // experts evenly with all other blocks (after a prefix that leaves time to pull their tokens), so both overlap.
+    // Decode tiles only: at prefill nearly every expert is hot, and spreading all of them costs 1-2 %
+    static constexpr bool kSpreadHotBlocks = (kOptMask & kOptSpreadHotBlocks) != 0 and not kEnableLPTSwizzle and BLOCK_M >= 64 and BLOCK_M <= 128;
+    static constexpr uint32_t kMinHotMBlocks = 3;
+    static constexpr uint32_t kSpreadPrefixDiv = 8;
+    uint32_t num_spread_blocks = 0;
+    uint32_t num_spread_prefix = 0;
 
     // Per-scheduler warmup waves; all CTA-pair schedulers together form one global wave.
     static constexpr uint32_t kNumSchedL1WavesDone = 0xffffffffu;
@@ -463,6 +536,21 @@ struct MegaMoEScheduler {
         }
 
         num_total_m_blocks = get_num_total_pool_blocks();
+        if constexpr (kSpreadHotBlocks) {
+            // The ring protocol needs the pool order once it wraps
+            if (num_total_m_blocks <= kNumRingBlocks) {
+                uint32_t num_blocks = 0;
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i)
+                    num_blocks += get_num_spread_blocks(math::ceil_div(stored_num_tokens_per_expert[i], BLOCK_M));
+                num_spread_blocks = __reduce_add_sync(0xffffffff, num_blocks);
+                num_spread_prefix = (num_total_m_blocks - num_spread_blocks) / kSpreadPrefixDiv;
+            }
+        }
+    }
+
+    static CUTLASS_DEVICE uint32_t get_num_spread_blocks(const uint32_t& num_m_blocks) {
+        return num_m_blocks >= kMinHotMBlocks ? num_m_blocks - 1u : 0u;
     }
 
     // CTA pairs in this scheduler's locality domain, counted by every leader CTA during dispatch. The launched SMs
@@ -537,6 +625,45 @@ struct MegaMoEScheduler {
         task_info_t result(block_phase, 0, 0, base_n_cluster, linear_m_block, 0, shape_n, shape_k, 1);
         uint32_t chunk_end_block = linear_m_block + 1u;
         uint32_t block_offset = 0;
+        if constexpr (kSpreadHotBlocks) {
+            if (num_spread_blocks > 0) {
+                // Claim index -> index among the spread blocks, or among the others
+                const uint32_t span = num_total_m_blocks - num_spread_prefix;
+                const uint32_t pos = linear_m_block - cute::min(linear_m_block, num_spread_prefix);
+                const uint32_t num_before = pos * num_spread_blocks / span;
+                const bool is_spread = linear_m_block >= num_spread_prefix and
+                    (pos + 1u) * num_spread_blocks / span > num_before;
+                const uint32_t idx = is_spread ? num_before : linear_m_block - num_before;
+                uint32_t idx_offset = 0;
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
+                    const uint32_t num_tokens = stored_num_tokens_per_expert[i];
+                    const uint32_t num_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
+                    const uint32_t num_spread = get_num_spread_blocks(num_m_blocks);
+                    const uint32_t num_items = is_spread ? num_spread : num_m_blocks - num_spread;
+                    // Both prefix sums in one pass (each stays far below 2^16)
+                    const uint32_t inclusive = math::warp_inclusive_sum(num_m_blocks << 16 | num_items, lane_idx);
+                    const uint32_t first_item = idx_offset + (inclusive & 0xffffu) - num_items;
+                    const uint32_t owner_mask = __ballot_sync(0xffffffff,
+                        i * 32 + lane_idx < kNumExpertsPerRank and idx >= first_item and idx < first_item + num_items);
+                    if (owner_mask) {
+                        const uint32_t owner_lane_idx = static_cast<uint32_t>(__ffs(owner_mask) - 1);
+                        const uint32_t m_block_idx = idx - first_item + (is_spread ? 1u : 0u);
+                        result.local_expert_idx = i * 32 + owner_lane_idx;
+                        result.m_block_idx = static_cast<uint16_t>(ptx::exchange(m_block_idx, owner_lane_idx));
+                        result.num_m_blocks = static_cast<uint16_t>(ptx::exchange(num_m_blocks, owner_lane_idx));
+                        result.pool_block_idx = ptx::exchange(block_offset + (inclusive >> 16) - num_m_blocks + m_block_idx, owner_lane_idx);
+                        result.valid_m = ptx::exchange(cute::min(num_tokens - m_block_idx * BLOCK_M, BLOCK_M), owner_lane_idx);
+                    }
+                    const uint32_t last = ptx::exchange(inclusive, 31);
+                    block_offset += last >> 16;
+                    idx_offset += last & 0xffffu;
+                }
+                if (out_chunk_end_block != nullptr)
+                    *out_chunk_end_block = chunk_end_block;
+                return result;
+            }
+        }
         #pragma unroll
         for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
             // Reduce whether task falls in this (optionally LPT-sorted) expert slot
@@ -754,7 +881,9 @@ struct MegaMoEScheduler {
         // With 192- and 240-row tiles they go at the tail, where they fill the CTA pairs that idle during the
         // last routed M blocks' L1 -> L2 chain instead of waiting for the shared L1 ahead of the routed L1 tasks.
         constexpr uint32_t kNumSharedL2Clusters = SHARED_L2_SHAPE_N / BLOCK_N / 2;
-        constexpr bool kIsSharedL2EarlyTile = BLOCK_M < 192;
+        // Up to 64-row tiles they also go last with `kOptSharedL2Last*`: claimed early, they hold back the routed L1 tasks behind them
+        constexpr bool kIsSharedL2Last = BLOCK_M <= 64 and (kOptMask & (BLOCK_M <= 16 ? kOptSharedL2LastBM16 : kOptSharedL2LastBM64)) != 0;
+        constexpr bool kIsSharedL2EarlyTile = BLOCK_M < 192 and not kIsSharedL2Last;
         const bool is_shared_l2_early = kIsSharedL2EarlyTile and
             math::ceil_div(num_tokens, BLOCK_M) * kNumSharedL2Clusters <= kNumSMs / 2;
         if constexpr (kHasShared) {
